@@ -131,5 +131,3 @@ Windowbackup:
   Min_size_similarity: 0.9
   Max_size_difference_bp: 50
   Require_pass: false
-Report:
-  Page_size: 50
