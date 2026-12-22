@@ -37,10 +37,10 @@ def normalize_vcf(source,output,m,audit,panel=None):
     if not header:
         raise ValueError(f'Missing VCF header: {source}')
 
-def normalize_clips(source,output,m,audit,panel=None):
+def normalize_clips(source,output,m,audit,panel=None,compresslevel=9):
     # This stage runs in a separate process and reads the same long sequences.
     csv.field_size_limit(max(csv.field_size_limit(), 2**31 - 1))
-    with opened(source) as src,gzip.open(output,'wt') as out:
+    with opened(source) as src,gzip.open(output,'wt',compresslevel=compresslevel) as out:
         reader=csv.DictReader(src,delimiter='\t')
         required={'CLIP_ID','CHR','POS0','POS1','SOFTCLIP_LEN','SEQUENCE'}
         if not required.issubset(reader.fieldnames or []):

@@ -219,10 +219,21 @@ compare_clip_alt <- function(alt_seq,clip_seq,opts=ra_defaults()) {
       gapOpening=opts$gap_open,gapExtension=opts$gap_extend)
     rev <- as.numeric(pwalign::score(y))>as.numeric(pwalign::score(x))
     aln <- if (rev) y else x
+    ra_alignment_metrics(aln,rev,clip,alt,result)
+  }, error=function(e) {
+    result$alignment_error <- paste0('ALIGNMENT_FAILED: ',conditionMessage(e))
+    result
+  })
+}
+
+# Convert an alignment to the public per-clip metrics. Scalar and vectorized
+# scoring share this code, including forward-strand tie breaking and coordinates.
+ra_alignment_metrics <- function(aln,rev,clip,alt,result,components=NULL) {
+  tryCatch({
     result$strand <- if (rev) '-' else '+'
-    result$score <- as.numeric(pwalign::score(aln))
-    pp <- strsplit(as.character(pwalign::alignedPattern(aln)),'',fixed=TRUE)[[1L]]
-    ss <- strsplit(as.character(pwalign::alignedSubject(aln)),'',fixed=TRUE)[[1L]]
+    result$score <- if(is.null(components)) as.numeric(pwalign::score(aln)) else components$score
+    pp <- strsplit(if(is.null(components)) as.character(pwalign::alignedPattern(aln)) else components$pattern,'',fixed=TRUE)[[1L]]
+    ss <- strsplit(if(is.null(components)) as.character(pwalign::alignedSubject(aln)) else components$subject,'',fixed=TRUE)[[1L]]
     if (!length(pp) || length(pp)!=length(ss)) stop('alineamiento vacio')
     valid <- pp!='-' & ss!='-'
     result$n_compared <- sum(valid)
@@ -237,10 +248,10 @@ compare_clip_alt <- function(alt_seq,clip_seq,opts=ra_defaults()) {
     result$clip_coverage_pct <- 100*result$n_aligned_clip/nchar(clip)
     result$alt_coverage_pct <- 100*result$n_aligned_alt/nchar(alt)
     # Coordenadas 1-based del ALT y clip orientado: start/end de XStringViews
-    result$alt_start <- as.integer(IRanges::start(pwalign::subject(aln)))
-    result$alt_end <- as.integer(IRanges::end(pwalign::subject(aln)))
-    cp1 <- as.integer(IRanges::start(pwalign::pattern(aln)))
-    cp2 <- as.integer(IRanges::end(pwalign::pattern(aln)))
+    result$alt_start <- if(is.null(components)) as.integer(IRanges::start(pwalign::subject(aln))) else components$alt_start
+    result$alt_end <- if(is.null(components)) as.integer(IRanges::end(pwalign::subject(aln))) else components$alt_end
+    cp1 <- if(is.null(components)) as.integer(IRanges::start(pwalign::pattern(aln))) else components$clip_start
+    cp2 <- if(is.null(components)) as.integer(IRanges::end(pwalign::pattern(aln))) else components$clip_end
     if (rev) {
       result$clip_start <- nchar(clip)-cp2+1L
       result$clip_end <- nchar(clip)-cp1+1L
@@ -248,10 +259,72 @@ compare_clip_alt <- function(alt_seq,clip_seq,opts=ra_defaults()) {
       result$clip_start <- cp1;result$clip_end <- cp2
     }
     result
-  }, error=function(e) {
+  },error=function(e) {
     result$alignment_error <- paste0('ALIGNMENT_FAILED: ',conditionMessage(e))
     result
   })
+}
+
+# pwalign accepts many patterns against one subject. Small bounded batches avoid
+# repeating its S4 dispatch and ALT/matrix setup for every independent sequence.
+# Cell limits and failures remain per clip; a failed batch retries the scalar API.
+compare_clips_alt <- function(alt_seq,clip_sequences,opts=ra_defaults()) {
+  if (!length(clip_sequences)) return(list())
+  alt <- ra_clean_seq(alt_seq,'ALT')
+  clips <- vapply(clip_sequences,ra_clean_seq,character(1L),'clip',USE.NAMES=FALSE)
+  results <- lapply(clips,function(clip) {
+    z <- ra_empty_alignment()
+    z$clip_entropy <- ra_entropy(clip)
+    if (as.double(nchar(alt))*as.double(nchar(clip)) > opts$max_align_cells)
+      z$alignment_error <- 'TOO_MANY_DP_CELLS'
+    z
+  })
+  eligible <- which(vapply(results,function(z) is.na(z$alignment_error),logical(1L)))
+  if (!length(eligible)) return(results)
+  context <- tryCatch(list(
+    matrix=pwalign::nucleotideSubstitutionMatrix(
+      match=opts$match,mismatch=opts$mismatch,baseOnly=FALSE),
+    subject=Biostrings::DNAString(alt)),error=function(e) NULL)
+  if (is.null(context)) return(lapply(clips,compare_clip_alt,alt_seq=alt,opts=opts))
+  for (offset in seq.int(1L,length(eligible),by=64L)) {
+    indices <- eligible[seq.int(offset,min(length(eligible),offset+63L))]
+    batch <- tryCatch({
+      patterns <- Biostrings::DNAStringSet(clips[indices])
+      x <- pwalign::pairwiseAlignment(pattern=patterns,subject=context$subject,
+        type='local',substitutionMatrix=context$matrix,
+        gapOpening=opts$gap_open,gapExtension=opts$gap_extend)
+      y <- pwalign::pairwiseAlignment(pattern=Biostrings::reverseComplement(patterns),
+        subject=context$subject,type='local',substitutionMatrix=context$matrix,
+        gapOpening=opts$gap_open,gapExtension=opts$gap_extend)
+      # Extract S4 vectors once. Subsetting one alignment object per clip would
+      # otherwise spend most of the saved dispatch time in S4 row extraction.
+      components <- function(aln) list(score=as.numeric(pwalign::score(aln)),
+        pattern=as.character(pwalign::alignedPattern(aln)),
+        subject=as.character(pwalign::alignedSubject(aln)),
+        alt_start=as.integer(IRanges::start(pwalign::subject(aln))),
+        alt_end=as.integer(IRanges::end(pwalign::subject(aln))),
+        clip_start=as.integer(IRanges::start(pwalign::pattern(aln))),
+        clip_end=as.integer(IRanges::end(pwalign::pattern(aln))))
+      rev <- as.numeric(pwalign::score(y))>as.numeric(pwalign::score(x))
+      # Keep each orientation's pattern/subject views together. Replacing rows
+      # across S4 alignments can retain the wrong underlying pattern sequence.
+      values <- vector('list',length(indices))
+      for(reverse in c(FALSE,TRUE)) {
+        group <- which(rev==reverse)
+        if(!length(group)) next
+        chosen <- components(if(reverse) y[group] else x[group])
+        values[group] <- lapply(seq_along(group),function(k) {
+          i <- indices[[group[[k]]]]
+          ra_alignment_metrics(NULL,reverse,clips[[i]],alt,results[[i]],
+            lapply(chosen,`[[`,k))
+        })
+      }
+      values
+    },error=function(e) NULL)
+    if (is.null(batch)) batch <- lapply(clips[indices],compare_clip_alt,alt_seq=alt,opts=opts)
+    results[indices] <- batch
+  }
+  results
 }
 
 ra_add_scores <- function(df,alt_seq,opts,pos) {
@@ -265,7 +338,10 @@ ra_add_scores <- function(df,alt_seq,opts,pos) {
   df <- df[!is.na(df$SEQUENCE) & nzchar(df$SEQUENCE) &
              is.finite(df$POS1) & nchar(df$SEQUENCE)>=opts$min_clip_len,,drop=FALSE]
   if (!nrow(df)) return(ra_add_scores(ra_empty_clips(),alt_seq,opts,pos))
-  aligned <- lapply(df$SEQUENCE,function(s) compare_clip_alt(alt_seq,s,opts))
+  # Align identical sequences once, then restore every original evidence row.
+  sequences <- unique(df$SEQUENCE)
+  scored <- compare_clips_alt(alt_seq,sequences,opts)
+  aligned <- scored[match(df$SEQUENCE,sequences)]
   z <- cbind(df,do.call(rbind,aligned))
   z$DIST_TO_POS <- as.numeric(z$POS1)-as.numeric(pos)
   z$strict <- !is.na(z$identity_pct) &
@@ -297,12 +373,18 @@ ra_competitor_ambiguity <- function(q,competitor_alts,opts) {
       match=opts$match,mismatch=opts$mismatch,baseOnly=FALSE)
   flags <- rep(FALSE,nrow(q))
   good <- which(q$alt_match & !is.na(q$score))
-  for (i in good) {
+  # Duplicate evidence rows still count individually, but their competitor
+  # alignments are identical. Include the score in the key for standalone callers.
+  keys <- paste(match(q$SEQUENCE[good],unique(q$SEQUENCE[good])),
+    match(q$score[good],unique(q$score[good])),sep=':')
+  representatives <- good[!duplicated(keys)]
+  competitor_dna <- lapply(comp,Biostrings::DNAString)
+  for (i in representatives) {
     clip <- Biostrings::DNAString(q$SEQUENCE[[i]])
     rc <- Biostrings::reverseComplement(clip)
-    for (seq in comp) {
-      if (nchar(seq)*nchar(q$SEQUENCE[[i]])>opts$max_align_cells) next
-      alt <- Biostrings::DNAString(seq)
+    for (j in seq_along(comp)) {
+      if (nchar(comp[[j]])*nchar(q$SEQUENCE[[i]])>opts$max_align_cells) next
+      alt <- competitor_dna[[j]]
       # Only score is needed, not a full alignment.
       f <- pwalign::pairwiseAlignment(clip,alt,type='local',
           substitutionMatrix=mat,gapOpening=opts$gap_open,
@@ -317,6 +399,7 @@ ra_competitor_ambiguity <- function(q,competitor_alts,opts) {
       }
     }
   }
+  flags[good] <- flags[good[match(keys,keys)]]
   flags
 }
 
@@ -372,12 +455,25 @@ ra_shared_peaks <- function(cl_q,cl_s,tolerance=25L,alt_only=TRUE) {
 # Detailed result: list(summary=one row, clips=table, clusters=table,
 #                       source_clips=optional table, source_clusters=optional table).
 # RESCUE_CANDIDATE never implies a confirmed genotype.
+# Source-only evidence is invariant across target samples at the same locus.
+# Retain the counts and clusters used by classification, not the raw sequences.
+ra_prepare_source <- function(chr,pos,alt_seq,source_table,opts=list()) {
+  cfg<-utils::modifyList(ra_defaults(),opts)
+  chr<-ra_chr(chr);pos<-as.numeric(pos);alt<-ra_clean_seq(alt_seq,'ALT')
+  input<-ra_select_table(source_table,chr,pos,cfg$window)
+  scored<-ra_add_scores(input,alt,cfg,pos)
+  list(chr=chr,pos=pos,alt=alt,parameters=cfg,n_clips=nrow(scored),
+    n_good=sum(scored$alt_match),n_failed=sum(!is.na(scored$alignment_error)),
+    clusters=ra_clusters(scored,pos,cfg))
+}
+
 evaluate_clip_rescue <- function(chr,pos,alt_seq,
                                  query_clips=NULL,source_clips=NULL,
                                  query_table=NULL,source_table=NULL,
                                  opts=list(), competitor_alts=NULL,
                                  sample_id=NA_character_,
-                                 source_id=NA_character_,alt_id=NA_character_) {
+                                 source_id=NA_character_,alt_id=NA_character_,
+                                 source_prepared=NULL) {
   cfg <- utils::modifyList(ra_defaults(),opts)
   chr <- ra_chr(chr);pos <- as.numeric(pos)
   if (length(pos)!=1L || !is.finite(pos) || pos<1 || pos!=floor(pos)) stop('POS must be a positive 1-based integer')
@@ -405,8 +501,13 @@ evaluate_clip_rescue <- function(chr,pos,alt_seq,
   cq <- ra_clusters(q,pos,cfg)
   s <- ra_add_scores(ra_empty_clips(),alt,cfg,pos)
   cs <- ra_clusters(s,pos,cfg)
-  has_source <- !is.null(source_clips) || !is.null(source_table)
-  if (has_source) {
+  has_source <- !is.null(source_prepared) || !is.null(source_clips) || !is.null(source_table)
+  if (!is.null(source_prepared)) {
+    if (!identical(source_prepared$chr,chr) || !identical(source_prepared$pos,pos) ||
+        !identical(source_prepared$alt,alt) || !identical(source_prepared$parameters,cfg))
+      stop('Source feature cache does not match locus or scoring parameters')
+    cs <- source_prepared$clusters
+  } else if (has_source) {
     input_s <- if (!is.null(source_table)) ra_select_table(source_table,chr,pos,cfg$window) else
        read_softclip_region(source_clips,chr,pos,cfg$window,cfg$read_chunk)
     s <- ra_add_scores(input_s,alt,cfg,pos)
@@ -429,9 +530,13 @@ evaluate_clip_rescue <- function(chr,pos,alt_seq,
                          q$alt_coverage_pct>=cfg$near_full_alt_pct)
   shared_good <- if(has_source) ra_shared_peaks(cq,cs,cfg$shared_peak_bp,TRUE) else NA_integer_
   shared_raw <- if(has_source) ra_shared_peaks(cq,cs,cfg$shared_peak_bp,FALSE) else NA_integer_
-  n_source_good <- if(has_source) sum(s$alt_match) else NA_integer_
+  n_source_good <- if(!is.null(source_prepared)) source_prepared$n_good else
+    if(has_source) sum(s$alt_match) else NA_integer_
   n_failed <- sum(!is.na(q$alignment_error))
-  n_source_failed <- if(has_source) sum(!is.na(s$alignment_error)) else NA_integer_
+  n_source_failed <- if(!is.null(source_prepared)) source_prepared$n_failed else
+    if(has_source) sum(!is.na(s$alignment_error)) else NA_integer_
+  n_source_clips <- if(!is.null(source_prepared)) source_prepared$n_clips else
+    if(has_source) nrow(s) else NA_integer_
   # Spatial review is deliberately stricter than generic clipping.
   # A single strong near-breakpoint peak, or two peaks on opposite sides.
   # When A is available, displaced pairs must reproduce in A (+/- tolerance).
@@ -543,7 +648,7 @@ evaluate_clip_rescue <- function(chr,pos,alt_seq,
     max_alt_compared_bp=if(n_good) max(q$n_compared[q$alt_match]) else NA_real_,
     n_alignment_skipped_or_failed=n_failed,
     n_alt_clips_competitor_ambiguous=n_competitor_ambiguous,
-    n_source_clips=if(has_source) nrow(s) else NA_integer_,
+    n_source_clips=n_source_clips,
     n_source_alt_matches=n_source_good,
     n_source_alignment_failed=n_source_failed,
     n_shared_alt_peaks=shared_good,n_shared_raw_peaks=shared_raw,
@@ -568,11 +673,11 @@ retroatlas_clip_classify <- function(chr,pos,alt_seq,
                                     query_clips=NULL,source_clips=NULL,
                                     query_table=NULL,source_table=NULL,
                                     params=list(), competitor_alts=NULL,
-                                    detailed=FALSE) {
+                                    detailed=FALSE, source_prepared=NULL) {
   full <- evaluate_clip_rescue(chr=chr,pos=pos,alt_seq=alt_seq,
        query_clips=query_clips,source_clips=source_clips,
        query_table=query_table,source_table=source_table,
-       opts=params, competitor_alts=competitor_alts)
+       opts=params, competitor_alts=competitor_alts,source_prepared=source_prepared)
   decision <- data.frame(
     resolution=as.character(full$summary$status[[1L]]),
     reason=as.character(full$summary$reason[[1L]]),

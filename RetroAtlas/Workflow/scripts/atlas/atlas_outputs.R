@@ -1,14 +1,7 @@
 # Cohort output helpers. BED coordinates are always zero-based, half-open.
 suppressPackageStartupMessages(library(data.table))
 
-aw_pack <- function(d,cols=NULL) {
-  d<-as.data.table(d)
-  if(!is.null(cols)) d<-d[,intersect(cols,names(d)),with=FALSE]
-  # Iterate column vectors directly: avoid a data.table row allocation per cell row.
-  rows<-if(!nrow(d) || !ncol(d)) list() else
-    unname(do.call(Map,c(list(f=function(...) unname(list(...))),unname(as.list(d)))))
-  list(columns=names(d),rows=rows)
-}
+
 
 aw_pieces <- function(d, width) {
   if(!nrow(d)) return(data.table(bin=integer(),observed_bp=double(),callable_bp=double()))
@@ -36,7 +29,7 @@ aw_size_groups <- function(size, similarity, tolerance) {
 aw_summarize_ins <- function(records, settings, cores=1L) {
   if(nrow(records) && cores>1L && uniqueN(records$CHROM)>1L) {
     parts<-aw_parallel(split(records,records$CHROM),function(r) aw_summarize_ins(r,settings),cores)
-    return(list(summary=rbindlist(lapply(parts,`[[`,'summary')),
+    return(list(summary=rbindlist(lapply(parts,`[[`,'summary'),use.names=TRUE),
                 records=rbindlist(lapply(parts,`[[`,'records'),fill=TRUE)))
   }
   empty<-data.table(CHROM=character(),start=double(),end=double(),INS_GROUP=character(),
@@ -160,7 +153,10 @@ aw_candidate_evidence <- function(records, detail='vectors') {
 
 aw_write <- function(x,path) {
   dir.create(dirname(path),recursive=TRUE,showWarnings=FALSE)
-  if(!ncol(x)) {con<-file(path,'wt');close(con)} else fwrite(x,path,sep='\t',na='NA')
+  temp<-tempfile(pattern=paste0('.',basename(path),'.'),tmpdir=dirname(path))
+  on.exit(unlink(temp),add=TRUE)
+  if(!ncol(x)) {con<-file(temp,'wt');close(con)} else fwrite(x,temp,sep='\t',na='NA')
+  if(!file.rename(temp,path)) stop('Cannot publish export: ',path)
 }
 
 aw_run <- function(spec) {
@@ -174,6 +170,29 @@ aw_run <- function(spec) {
   engine$compare_script_dir<-dirname(spec$engine)
   sys.source(spec$sex_module,envir=engine)
   x<-readRDS(spec$internal);catalog<-readRDS(spec$catalog)
+  if(!is.null(spec$window_reuse_catalog)) {
+    cached<-readRDS(spec$window_reuse_catalog)
+    keys<-c('clusters','strata','plausible_locus_links')
+    if(!isTRUE(all.equal(catalog[keys],cached[keys],check.attributes=FALSE)))
+      stop('Window checkpoint does not match the current merged catalogue')
+    backup<-cached$window_backup
+    settings_only<-function(s) s[setdiff(names(s),'workers')]
+    if(is.null(backup) || !identical(backup$format_version,'RetroAtlas_Interpopulation_Backup_v2') ||
+       !isTRUE(all.equal(settings_only(backup$settings),settings_only(spec$settings))) ||
+       !identical(cached$metadata$reference_build,spec$assembly) ||
+       !isTRUE(all.equal(backup$original_min_support,spec$primary_support)) ||
+       !isTRUE(all.equal(backup$rescue_min_support,spec$rescue_support)))
+      stop('Incompatible window checkpoint settings')
+    windows<-as.data.table(backup$windows);candidates<-as.data.table(backup$ins_candidates)
+    if(!all(c('CHROM','start','end','N_CALLABLE','N_NOT_CALLABLE','N_SEX_EXCLUDED','N_SAMPLES') %in% names(windows)) ||
+       !all(windows$N_SAMPLES==nrow(x$manifest)) ||
+       any(windows$N_CALLABLE+windows$N_NOT_CALLABLE+windows$N_SEX_EXCLUDED!=windows$N_SAMPLES))
+      stop('Invalid window checkpoint structure or sample counts')
+    catalog$window_backup<-backup
+    message('[ATLAS WINDOWS REUSED] windows=',nrow(windows),' | candidate_groups=',nrow(candidates),
+            ' | VCF_normalization=SKIPPED | coverage_scan=SKIPPED | candidate_grouping=SKIPPED')
+    return(aw_publish(spec,x,catalog,windows,candidates,engine$sa_manifest(x$manifest)))
+  }
   m<-as.data.table(x$manifest);settings<-spec$settings;w<-as.integer(settings$window_bp)
   if(!identical(x$metadata$reference_build,spec$assembly)) stop('Atlas export assembly mismatch')
   mapping<-as.data.table(read_chromosome_map(spec$mapping))[included==TRUE]
@@ -316,6 +335,40 @@ aw_run <- function(spec) {
   dir.create(public,recursive=TRUE,showWarnings=FALSE);dir.create(private,recursive=TRUE,showWarnings=FALSE)
   aw_write(records,file.path(private,'window_evidence_PRIVATE.tsv'))
   aw_write(rbindlist(audits),file.path(private,'window_sources_PRIVATE.tsv'))
+  catalog$window_backup<-list(format_version='RetroAtlas_Interpopulation_Backup_v2',settings=settings,source_scope='ORIGINAL_ALL_REGIONS_PLUS_REGIONAL_RESCUE',
+    original_min_support=spec$primary_support,rescue_min_support=spec$rescue_support,
+    windows=windows,ins_candidates=candidates,
+    candidate_evidence=aw_candidate_evidence(merged$records,catalog$metadata$detail),
+    detail=catalog$metadata$detail,
+    selection='Callable VCF INS excluding exact PRIMARY or explicitly used resolved VCF rescues; REVIEW retained',
+    evaluation_context='Nearby population states within VCF search range are context, not proof of allele identity or exhaustive window evaluation',
+    callable_only=TRUE,allele_counts_scope='Observed concordant VCF genotypes among candidate samples only, excluding REVIEW; not population AF',
+    interpretation='No VCF call is not confirmed reference. Size bins are candidates, not confirmed TE/rescues or population AF. With vectors detail, candidate_evidence preserves exact positions and available inserted sequences, with no cross-row sample linkage.')
+  ce<-catalog$window_backup$candidate_evidence
+  if(nrow(ce)) ce[,PAR:=engine$sa_par(CHROM,POS,spec$assembly)]
+  catalog$window_backup$candidate_evidence<-ce
+  catalog$window_backup$par_policy<-'PAR detections retained on original chromosome; AC_OBSERVED/AN_OBSERVED unavailable for PAR-overlapping windows'
+  return(aw_publish(spec,x,catalog,windows,candidates,engine$sa_manifest(x$manifest)))
+}
+
+aw_with_metadata <- function(table, metadata) {
+  d<-copy(as.data.table(table))
+  ids<-match(d$sample_id,metadata$sample_id)
+  if(anyNA(ids)) stop('Export table has samples without population metadata')
+  d[,`:=`(population=metadata$population[ids],superpopulation=metadata$superpopulation[ids])]
+  d
+}
+
+aw_publish <- function(spec,x,catalog,windows,candidates,sample_metadata) {
+  started<-proc.time()[[3L]]
+  public<-spec$public;private<-spec$private
+  dir.create(public,recursive=TRUE,showWarnings=FALSE);dir.create(private,recursive=TRUE,showWarnings=FALSE)
+  sample_metadata<-sample_metadata[,.(sample_id,sex,population,superpopulation)]
+  for(key in c('locus_sample_states','primary_members'))
+    x[[key]]<-aw_with_metadata(x[[key]],sample_metadata)
+  aw_write(sample_metadata,file.path(private,'sample_metadata_PRIVATE.tsv'))
+  aw_write(x$locus_sample_states,file.path(private,'locus_sample_states_PRIVATE.tsv'))
+  aw_write(x$primary_members,file.path(private,'primary_members_PRIVATE.tsv'))
   summary<-copy(catalog$clusters)
   summary[,`:=`(start=pmax(0,POS_MIN-1),end=POS_MAX,ASSEMBLY=rep(spec$assembly,.N))]
   # TSV is a concise summary; full synchronized vectors remain in the RDS.
@@ -330,23 +383,15 @@ aw_run <- function(spec) {
   aw_write(rescues,file.path(private,'rescues_PRIVATE.tsv'))
   rescue_summary<-rescues[,.(N_SAMPLES=uniqueN(sample_id)),by=.(locus_id,state,rescue_type)]
   aw_write(rescue_summary,file.path(public,'rescues_summary.tsv'))
-  catalog$window_backup<-list(format_version='RetroAtlas_Interpopulation_Backup_v2',settings=settings,source_scope='ORIGINAL_ALL_REGIONS_PLUS_REGIONAL_RESCUE',
-    original_min_support=spec$primary_support,rescue_min_support=spec$rescue_support,
-    windows=windows,ins_candidates=candidates,
-    candidate_evidence=aw_candidate_evidence(merged$records,catalog$metadata$detail),
-    detail=catalog$metadata$detail,
-    selection='Callable VCF INS excluding exact PRIMARY or explicitly used resolved VCF rescues; REVIEW retained',
-    evaluation_context='Nearby population states within VCF search range are context, not proof of allele identity or exhaustive window evaluation',
-    callable_only=TRUE,allele_counts_scope='Observed concordant VCF genotypes among candidate samples only, excluding REVIEW; not population AF',
-    interpretation='No VCF call is not confirmed reference. Size bins are candidates, not confirmed TE/rescues or population AF. With vectors detail, candidate_evidence preserves exact positions and available inserted sequences, with no cross-row sample linkage.')
-  ce<-catalog$window_backup$candidate_evidence
-  if(nrow(ce)) ce[,PAR:=engine$sa_par(CHROM,POS,spec$assembly)]
-  catalog$window_backup$candidate_evidence<-ce
-  catalog$window_backup$par_policy<-'PAR detections retained on original chromosome; AC_OBSERVED/AN_OBSERVED unavailable for PAR-overlapping windows'
   catalog$metadata$coordinates<-'BED0_HALF_OPEN; insertion POS is 1-based'
   catalog$rescue_summary<-rescue_summary
-  saveRDS(catalog,file.path(public,'Atlas_merge.rds'),compress='gzip')
-  message('[ATLAS EXPORT] complete | seconds=',round(proc.time()[[3L]]-started,2),
+  path<-file.path(public,'Atlas_merge.rds')
+  temp<-tempfile(pattern='.catalog.',tmpdir=public)
+  on.exit(unlink(temp),add=TRUE)
+  saveRDS(catalog,temp,compress='gzip')
+  if(!file.rename(temp,path)) stop('Cannot publish public catalogue')
+  message('[ATLAS EXPORT] complete | publication_seconds=',round(proc.time()[[3L]]-started,2),
     ' | windows=',nrow(windows),' | candidate_groups=',nrow(candidates))
-  invisible(list(internal=x,catalog=catalog,windows=windows,candidates=candidates,rescues=rescues))
+  invisible(list(internal=x,catalog=catalog,windows=windows,candidates=candidates,rescues=rescues,
+                 sample_metadata=sample_metadata))
 }

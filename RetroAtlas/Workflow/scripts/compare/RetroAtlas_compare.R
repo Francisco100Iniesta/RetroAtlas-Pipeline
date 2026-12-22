@@ -632,15 +632,7 @@ ra_fragment_evaluate <- function(source,frags,cfg) {
   list(status='NO_FRAGMENT',ids='',sum_svlen=NA_real_)
 }
 
-ra_softclip_evaluate <- function(source,src_clips,tgt_clips,src_tbl,tgt_tbl,cfg,
-                                 competitors=NULL) {
-  empty<-list(resolution='NO_CLIP_EVALUATION',reason='',n_good_alt_clips=NA_integer_,
-       details=NULL)
-  if(!cfg$clip_enabled || !isTRUE(source$seq_valid)) {
-    empty$reason<-'ALT_NOT_DIRECTLY_RECONSTRUCTED_OR_CLIP_DISABLED'
-    return(empty)
-  }
-  tryCatch({
+ra_softclip_parameters <- function(cfg) {
     params<-list(window=cfg$clip_window,core_window=cfg$clip_core_window,
        rescue_min_clips=cfg$clip_min_clips,
        rescue_min_cluster=cfg$clip_min_cluster,
@@ -648,12 +640,31 @@ ra_softclip_evaluate <- function(source,src_clips,tgt_clips,src_tbl,tgt_tbl,cfg,
        min_clip_coverage=cfg$clip_min_coverage,
        min_alt_union_bp=cfg$clip_min_union_bp)
     params <- utils::modifyList(if(is.null(cfg$softclip_options)) list() else cfg$softclip_options, params)
+    params
+}
+
+ra_softclip_source_prepare <- function(source,table,cfg) {
+  if(!cfg$clip_enabled || !isTRUE(source$seq_valid)) return(NULL)
+  ra_prepare_source(source$CHROM,round(source$POS),source$ALT_SEQUENCE,
+    table,ra_softclip_parameters(cfg))
+}
+
+ra_softclip_evaluate <- function(source,src_clips,tgt_clips,src_tbl,tgt_tbl,cfg,
+                                 competitors=NULL,source_prepared=NULL) {
+  empty<-list(resolution='NO_CLIP_EVALUATION',reason='',n_good_alt_clips=NA_integer_,
+       details=NULL)
+  if(!cfg$clip_enabled || !isTRUE(source$seq_valid)) {
+    empty$reason<-'ALT_NOT_DIRECTLY_RECONSTRUCTED_OR_CLIP_DISABLED'
+    return(empty)
+  }
+  tryCatch({
+    params<-ra_softclip_parameters(cfg)
     # Explicitly supply source_clips and query_clips in the correct direction.
     full<-retroatlas_clip_classify(chr=source$CHROM,pos=round(source$POS),
        alt_seq=source$ALT_SEQUENCE,query_clips=if(is.null(tgt_tbl)) tgt_clips else NULL,
        source_clips=if(is.null(src_tbl)) src_clips else NULL,
        query_table=tgt_tbl,source_table=src_tbl,params=params,
-       competitor_alts=competitors,detailed=TRUE)
+       competitor_alts=competitors,detailed=TRUE,source_prepared=source_prepared)
     list(resolution=as.character(full$decision$resolution[[1L]]),
        reason=as.character(full$decision$reason[[1L]]),
        n_good_alt_clips=as.integer(full$decision$n_good_alt_clips[[1L]]),

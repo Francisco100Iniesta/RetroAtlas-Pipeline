@@ -50,5 +50,3 @@ def validate_atlas(settings, samples, final_window):
         raise ValueError('WindowBackup.workers must be positive')
     if w['window_bp'] < 1 or not 0 < w['min_callable_fraction'] <= 1 or not 0 < w['min_size_similarity'] <= 1:
         raise ValueError('Invalid WindowBackup window/fraction/size similarity')
-    if settings['Report']['page_size'] < 1:
-        raise ValueError('Report.page_size must be positive')

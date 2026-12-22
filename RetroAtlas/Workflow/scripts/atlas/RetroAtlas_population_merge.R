@@ -19,7 +19,7 @@ pm_cfg_defaults <- function() {
   # Merge-specific defaults take priority over unused two-sample identifiers.
   list(manifest='',outdir='RetroAtlas_POPULATION',catalog_id='COHORT',
     reference_build='GRCh38',seed=20261013L,public_detail='summary',overwrite=FALSE,
-    min_samples=10L,min_public_stratum_n=5L,cores=16L,io_cores=2L,clip_cores=4L,
+    min_samples=10L,min_public_stratum_n=5L,cores=16L,io_cores=2L,clip_cores=4L,memory_mb=0,
     primary_min_support=3,min_svlen=50,
     require_pass_cover=TRUE,require_pass_region=TRUE,
     require_resolved_class=TRUE,require_resolved_event=TRUE,
@@ -49,7 +49,7 @@ pm_cfg_defaults <- function() {
     clip_min_union_bp=200,
     # Progress is logged after each completed group of loci. Errors are fatal by default.
     progress_batch_loci=1000L,clip_error_policy='abort',
-    evidence_scheduler='dynamic',worker_chunk_loci=4L,
+    evidence_scheduler='static',worker_chunk_loci=64L,
     source_clip_cache_enabled=TRUE,source_clip_cache_save_rds=TRUE,
     fragment_enabled=TRUE,fragment_window=1000,
     fragment_max_components=4,fragment_max_span=1000,fragment_size_sim=0.80,
@@ -92,6 +92,7 @@ pm_parse <- function(argv=commandArgs(trailingOnly=TRUE)) {
   if(!x$clip_evaluation %in% c('unresolved_only','all')) stop('--clip-evaluation unresolved_only|all')
   if(!x$clip_error_policy %in% c('abort','report')) stop('--clip-error-policy abort|report')
   if(!x$evidence_scheduler %in% c('dynamic','static')) stop('--evidence-scheduler dynamic|static')
+  if(x$memory_mb<0) stop('--memory-mb must be nonnegative')
   if(x$worker_chunk_loci<1L) stop('--worker-chunk-loci must be positive')
   if(isTRUE(x$source_clip_cache_enabled) && x$clip_input_mode!='preload')
     stop('--source-clip-cache-enabled true requires --clip-input-mode preload')
@@ -121,7 +122,7 @@ pm_modules <- function(cfg) {
   if(cfg$clip_enabled) {
     cenv <- new.env(parent=e)
     sys.source(pm_path(cfg$softclip_module),envir=cenv)
-    for(fn in c('retroatlas_clip_classify','load_softclip_table')) {
+    for(fn in c('retroatlas_clip_classify','load_softclip_table','ra_prepare_source')) {
       if(!exists(fn,envir=cenv,inherits=FALSE,mode='function')) stop('Missing clip API ',fn)
       assign(fn,get(fn,envir=cenv,inherits=FALSE),envir=e)
     }
@@ -183,6 +184,24 @@ pm_first <- function(d,aliases,default=NA) {
   if(length(a)) return(d[[a[[1L]]]])
   rep(default,nrow(d))
 }
+# Coalesce annotation aliases per observation, including finalized repeat names.
+# Preserve combined annotations (e.g. AluJb|AluJb) as one value per PRIMARY.
+pm_element_types <- function(d) {
+  out<-rep(NA_character_,nrow(d))
+  aliases<-c('element_type','ELEMENT_TYPE','TE_SUBFAMILY','SVA_SUBFAMILY',
+             'ALU_SUBFAMILY','element_subfamily','subfamily','repeat_elements')
+  for(a in intersect(aliases,names(d))) {
+    values<-d[[a]]
+    if(is.list(values)) values<-vapply(values,function(v) {
+      v<-as.character(v);v<-v[!is.na(v) & nzchar(trimws(v)) & !trimws(v) %in% c('NA','N/A','.')]
+      if(length(v)) paste(v,collapse='|') else NA_character_
+    },character(1)) else values<-as.character(values)
+    valid<-!is.na(values) & nzchar(trimws(values)) & !trimws(values) %in% c('NA','N/A','.')
+    use<-is.na(out) & valid
+    out[use]<-values[use]
+  }
+  out
+}
 pm_detection_eligible <- function(region,karyotype,ploidy) {
   (is.finite(ploidy) & ploidy>0L) | (region=='Y_PAR' & karyotype=='XY')
 }
@@ -200,8 +219,7 @@ pm_load_sample <- function(row,e,cfg) {
     tsd_detected=as.character(pm_first(raw,c('tsd_detected','TSD_DETECTED'),NA_character_)),
     tsd_length=suppressWarnings(as.numeric(pm_first(raw,c('tsd_length','TSD_LENGTH'),NA_real_))),
     tsd_sequence=as.character(pm_first(raw,c('tsd_sequence','TSD_SEQUENCE'),NA_character_)),
-    element_type=as.character(pm_first(raw,c('element_type','ELEMENT_TYPE',
-      'TE_SUBFAMILY','SVA_SUBFAMILY','ALU_SUBFAMILY','element_subfamily','subfamily'),NA_character_)))]
+    element_type=pm_element_types(raw))]
   quality<-e$ra_quality(row$quality_regions[[1L]],cfg$chromosome_map,d,cfg,row$sex[[1L]])
   d[,source_callable:=quality$callable[match(uid,quality$uid)]]
   d[,primary_eligible:=primary_eligible & source_callable %in% TRUE]
@@ -256,7 +274,9 @@ pm_cluster <- function(primary,edges,cfg) {
   if(anyDuplicated(p$uid)) stop('Duplicate PRIMARY UID')
   u<-p$uid;sid<-p$sample_id;n<-nrow(p)
   parent<-seq_len(n);members<-lapply(seq_len(n),function(i)i)
-  idx<-setNames(seq_len(n),u)
+  # Character [[ lookups on a named vector scan it repeatedly. Resolve both
+  # endpoint columns once, keeping the exact candidate-edge processing order.
+  edge_a<-match(edges$uid_a,u);edge_b<-match(edges$uid_b,u)
   pairkey<-function(a,b) paste(sort(c(a,b)),collapse='||')
   ok<-new.env(parent=emptyenv(),hash=TRUE)
   if(nrow(edges)) for(i in seq_len(nrow(edges))) assign(
@@ -264,7 +284,7 @@ pm_cluster <- function(primary,edges,cfg) {
   root<-function(j) {while(parent[[j]]!=j) j<-parent[[j]];j}
   decisions<-vector('list',nrow(edges))
   for(k in seq_len(nrow(edges))) {
-    a<-idx[[edges$uid_a[[k]]]];b<-idx[[edges$uid_b[[k]]]]
+    a<-edge_a[[k]];b<-edge_b[[k]]
     x<-root(a);y<-root(b);accepted<-FALSE;why<-'ALREADY_TOGETHER'
     if(x!=y) {
       aa<-members[[x]];bb<-members[[y]]
@@ -298,11 +318,13 @@ pm_cluster <- function(primary,edges,cfg) {
   setorder(loc,chr_sort,CHROM,POS,root_id)
   loc[,locus_id:=sprintf('LocusAtlas_%07d',seq_len(.N))]
   if(nrow(edges)) {
-    for(i in seq_len(nrow(loc))) {
-      uu<-p[root_id==loc$root_id[[i]],uid]
-      w<-edges[uid_a %in% uu & uid_b %in% uu]
-      if(nrow(w)) loc$Q_MIN[[i]]<-min(w$Q)
-    }
+    # Q_MIN includes every candidate edge internal to the frozen cluster, not
+    # only the edges that caused a join. Map endpoints once instead of scanning
+    # the complete edge table separately for every locus.
+    edge_roots<-data.table(root_a=all_roots[edge_a],
+      root_b=all_roots[edge_b],Q=edges$Q)
+    q_min<-edge_roots[root_a==root_b,.(Q_MIN=min(Q)),by=.(root_id=root_a)]
+    loc[q_min,on='root_id',Q_MIN:=i.Q_MIN]
   }
   p[loc,on='root_id',locus_id:=i.locus_id]
   setcolorder(loc,c('locus_id',setdiff(names(loc),'locus_id')))
@@ -383,7 +405,30 @@ pm_neighbors <- function(locus_id,relations) {
   if(!nrow(relations)) return(relations[0L])
   relations[locus_a==locus_id | locus_b==locus_id]
 }
-pm_slice <- function(dt,chr,pos,win) {
+# Build adjacency in edge order once; scanning all edges per locus is quadratic.
+pm_neighbor_index <- function(locus_ids,relations) {
+  rows<-if(nrow(relations)) split(rep(seq_len(nrow(relations)),2L),
+    c(relations$locus_a,relations$locus_b)) else list()
+  lookup<-match(locus_ids,names(rows))
+  empty<-relations[0L]
+  lapply(lookup,function(k) if(is.na(k)) empty else relations[sort(unique(rows[[k]]))])
+}
+# Vectorize the interval searches over all representatives in a chromosome.
+# findInterval validates the full sorted POS vector: doing that for every locus
+# turns binary lookup back into a linear scan. Retain the original integer,
+# inclusive bounds exactly, including tied positions and original row order.
+pm_window_index <- function(tables,chr,pos,win) {
+  lower<-rep.int(1L,length(pos));upper<-integer(length(pos))
+  for(ch in unique(chr)) {
+    z<-tables[[ch]]
+    if(is.null(z) || !nrow(z)) next
+    ii<-which(chr==ch)
+    lower[ii]<-findInterval(pos[ii]-win-1,z$POS)+1L
+    upper[ii]<-findInterval(pos[ii]+win,z$POS)
+  }
+  list(lower=lower,upper=upper)
+}
+pm_slice <- function(dt,chr,pos,win,index=NULL,j=NULL) {
   # Support per-chromosome caches to avoid O(VCF size * N loci) rescans.
   if(is.list(dt) && !is.data.frame(dt)) {
     s<-dt[[chr]]
@@ -393,8 +438,12 @@ pm_slice <- function(dt,chr,pos,win) {
     s<-dt[CHROM==chr]
   }
   if(!nrow(s)) return(s)
-  lo<-findInterval(pos-win-1,s$POS)+1L
-  hi<-findInterval(pos+win,s$POS)
+  if(is.null(index)) {
+    lo<-findInterval(pos-win-1,s$POS)+1L
+    hi<-findInterval(pos+win,s$POS)
+  } else {
+    lo<-index$lower[[j]];hi<-index$upper[[j]]
+  }
   if(hi<lo) return(s[0L])
   s[seq.int(lo,hi)]
 }
@@ -455,6 +504,17 @@ pm_clip_cache_prepare <- function(row,windows,e,cfg,cache_dir) {
     return(NULL)
   }
   t0<-Sys.time()
+  cache_file<-file.path(cache_dir,sprintf('softclip_cache_%03d.rds',as.integer(row$RA_CACHE_INDEX[[1L]])))
+  if(isTRUE(cfg$source_clip_cache_save_rds)) {
+    saved<-pm_read_rds(cache_file)
+    if(is.list(saved) && identical(saved$schema,1L) &&
+       identical(saved$input,pm_file_identity(path)) &&
+       identical(saved$windows,as.data.frame(windows)) &&
+       is.list(saved$target) && is.list(saved$source)) {
+      message('[POP][CLIP_CACHE_DISK_REUSE] sample=',sid)
+      return(saved)
+    }
+  }
   # load_softclip_table reads the gzip exactly once, preserving original rows.
   raw<-as.data.table(e$load_softclip_table(path))
   needed<-c('CLIP_ID','CHR','POS0','POS1','SOFTCLIP_LEN','SEQUENCE')
@@ -471,15 +531,15 @@ pm_clip_cache_prepare <- function(row,windows,e,cfg,cache_dir) {
   rm(raw)
   # Preserve the stable tie order from the original file for target selection.
   target<-copy(filtered);setorder(target,CHROM,POS,RA_INPUT_ORDER)
-  source<-copy(filtered);setorder(source,CHROM,POS,RA_INPUT_ORDER)
-  source_by_chr<-split(source,source$CHROM)
   target_by_chr<-split(target,target$CHROM)
-  ans<-list(source=source_by_chr,target=target_by_chr,
+  # Source slicing restores original order; both roles share the same columns.
+  ans<-list(source=target_by_chr,target=target_by_chr,
+    schema=1L,input=pm_file_identity(path),windows=as.data.frame(windows),
     read_rows=read_rows,retained_rows=nrow(filtered))
   if(isTRUE(cfg$source_clip_cache_save_rds)) {
     # Number-based filenames avoid exposing sample identifiers in paths.
     cache_file<-file.path(cache_dir,sprintf('softclip_cache_%03d.rds',as.integer(row$RA_CACHE_INDEX[[1L]])))
-    saveRDS(ans,cache_file,compress=FALSE)
+    pm_atomic_rds(ans,cache_file)
   }
   bytes<-as.numeric(object.size(ans))
   message('[POP][CLIP_CACHE_READY] sample=',sid,' | read_rows=',read_rows,
@@ -488,10 +548,10 @@ pm_clip_cache_prepare <- function(row,windows,e,cfg,cache_dir) {
     ' | source_target_cached=TRUE')
   ans
 }
-pm_clip_source_slice <- function(cache,chr,pos,window) {
+pm_clip_source_slice <- function(cache,chr,pos,window,index=NULL,j=NULL) {
   # The D1 source reader returned rows in ORIGINAL gzip order, whereas
   # target preloading returned coordinate-sorted rows. Restore this order.
-  z<-pm_slice(cache,chr,pos,window)
+  z<-pm_slice(cache,chr,pos,window,index,j)
   if(!nrow(z)) return(data.frame(CLIP_ID=character(),CHR=character(),
     POS0=numeric(),POS1=numeric(),SOFTCLIP_LEN=numeric(),SEQUENCE=character(),
     stringsAsFactors=FALSE))
@@ -541,6 +601,44 @@ pm_read_sample_vcf <- function(row,e,cfg) {
   if(nrow(v)) setorder(v,CHROM,POS)
   list(table=v,audit=rbindlist(lapply(out,`[[`,'audit'),fill=TRUE))
 }
+pm_primary_rows <- function(target_primary,chr,pos,win) {
+  # Resolve all sample/query windows in one pass per chromosome. The returned
+  # row numbers retain PRIMARY input order: competitor selection keeps the
+  # first six unique ALTs, so coordinate order would change its semantics.
+  if(!length(chr) || !length(pos) || !length(win)) return(list())
+  n<-max(length(chr),length(pos),length(win))
+  if(any(!c(length(chr),length(pos),length(win)) %in% c(1L,n)))
+    stop('PRIMARY window query lengths must be equal or scalar')
+  chr<-rep_len(as.character(chr),n);pos<-rep_len(as.numeric(pos),n)
+  win<-rep_len(as.numeric(win),n)
+  out<-rep(list(integer()),n)
+  if(!nrow(target_primary)) return(out)
+  pp<-as.numeric(target_primary$POS);ch<-as.character(target_primary$CHROM)
+  valid<-which(!is.na(ch) & is.finite(pp))
+  by_chr<-split(valid,ch[valid])
+  queries<-split(which(!is.na(chr)),chr[!is.na(chr)])
+  for(cc in intersect(names(by_chr),names(queries))) {
+    original<-by_chr[[cc]];qq<-queries[[cc]]
+    # abs(finite_POS - +/-Inf) <= Inf is TRUE under the original predicate.
+    unbounded<-qq[!is.na(pos[qq]) & !is.na(win[qq]) & win[qq]==Inf]
+    if(length(unbounded)) out[unbounded]<-rep(list(original),length(unbounded))
+    qq<-qq[is.finite(pos[qq]) & is.finite(win[qq]) & win[qq]>=0]
+    if(!length(qq)) next
+    ordered<-original[order(pp[original],original)]
+    sorted_pos<-pp[ordered]
+    # Expand only candidate bounds by rounding error. Final filtering uses the
+    # original absolute-distance expression, including fractional coordinates.
+    pad<-2*.Machine$double.eps*pmax(1,abs(pos[qq]),abs(win[qq]))
+    lo<-findInterval(pos[qq]-win[qq]-pad,sorted_pos,left.open=TRUE)+1L
+    hi<-findInterval(pos[qq]+win[qq]+pad,sorted_pos)
+    for(k in which(hi>=lo)) {
+      q<-qq[[k]];rows<-ordered[seq.int(lo[[k]],hi[[k]])]
+      rows<-rows[abs(pp[rows]-pos[[q]])<=win[[q]]]
+      out[[q]]<-sort.int(rows)
+    }
+  }
+  out
+}
 pm_seq_competitors <- function(target_primary,source,cfg) {
   if(!nrow(target_primary)) return(NULL)
   z<-target_primary[CHROM==source$CHROM & is.finite(POS) &
@@ -554,13 +652,16 @@ pm_positive <- function(row) row$state %in% c('PRIMARY','RESCUE_GT','RESCUE_ASSU
 # already-existing PRIMARY representation in a related locus.
 pm_one_state <- function(locus,source,source_sample,target_row,target_primary,
                          edges,quality,vcf,frags,clips_target,source_clip_path,e,cfg,
-                         missing_vcf,source_clip_cache=NULL) {
+                         missing_vcf,source_clip_cache=NULL,source_prepared=NULL,
+                         sex_region=NULL,ploidy=NULL,evidence_index=NULL,j=NULL) {
   lid<-locus$locus_id[[1L]];sid<-target_row$sample_id[[1L]]
+  if(is.null(sex_region)) sex_region<-as.character(e$sa_region(
+    locus$CHROM[[1L]],locus$POS[[1L]],cfg$reference_build))
+  if(is.null(ploidy)) ploidy<-as.integer(e$sa_ploidy(sex_region,target_row$sex_karyotype[[1L]]))
+  region_value<-as.character(sex_region);ploidy_value<-as.integer(ploidy)
   ret<-pm_empty_state(lid,sid)
   ret[,`:=`(source_uid=source$uid,source_sample=source$sample_id,
-    ploidy=as.integer(e$sa_ploidy(e$sa_region(locus$CHROM[[1L]],locus$POS[[1L]],
-      cfg$reference_build),target_row$sex_karyotype[[1L]])),
-    sex_region=as.character(e$sa_region(locus$CHROM[[1L]],locus$POS[[1L]],cfg$reference_build)),
+    ploidy=ploidy_value,sex_region=region_value,
     callable=isTRUE(quality$callable[[1L]]),
     callability_status=as.character(quality$quality_status[[1L]]),
     frac_ge20=as.numeric(quality$frac_ge20[[1L]]),
@@ -585,8 +686,9 @@ pm_one_state <- function(locus,source,source_sample,target_row,target_primary,
     return(ret)
   }
   # Already has a PRIMARY at this locus: the caller should not invoke this function.
-  own<-target_primary[CHROM==locus$CHROM[[1L]] &
-    abs(POS-locus$POS[[1L]])<=cfg$reconcile_window]
+  own<-if(is.null(evidence_index)) target_primary[CHROM==locus$CHROM[[1L]] &
+    abs(POS-locus$POS[[1L]])<=cfg$reconcile_window] else
+    target_primary[evidence_index$primary_nearby[[j]]]
   if(nrow(edges)) {
     z<-edges[plausible==TRUE | unresolved_nearby==TRUE]
     related<-unique(ifelse(z$locus_a==lid,z$locus_b,z$locus_a))
@@ -604,13 +706,13 @@ pm_one_state <- function(locus,source,source_sample,target_row,target_primary,
   local_links<-edges[plausible==TRUE | unresolved_nearby==TRUE]
   unresolved_links<-local_links[unresolved_nearby==TRUE]
   # Source is a directly reconstructed ALT from an ACTUAL sample, never a consensus.
-  zvcf<-pm_slice(vcf,source$CHROM,source$POS,cfg$vcf_window)
+  zvcf<-pm_slice(vcf,source$CHROM,source$POS,cfg$vcf_window,evidence_index$vcf,j)
   is_par<-ret$sex_region[[1L]] %in% c('X_PAR','Y_PAR')
   # Evaluate local VCF evidence without claiming a PAR allele dosage.
   v<-e$ra_vcf_evaluate(source,zvcf,cfg,if(is_par) 2L else ret$ploidy[[1L]])
   if(is.data.frame(v$supporting_records) && nrow(v$supporting_records) && 'GT' %in% names(v$supporting_records))
     ret[,GT_RAW:=paste(unique(as.character(v$supporting_records$GT)),collapse=';')]
-  f<-e$ra_fragment_evaluate(source,pm_slice(frags,source$CHROM,source$POS,cfg$fragment_window),cfg)
+  f<-e$ra_fragment_evaluate(source,pm_slice(frags,source$CHROM,source$POS,cfg$fragment_window,evidence_index$fragments,j),cfg)
   ret[,`:=`(vcf_status=v$status,vcf_callers=v$alt_callers,
     vcf_evidence_ids=v$selected_record_ids,fragment_status=f$status,
     fragment_ids=f$ids)]
@@ -618,12 +720,14 @@ pm_one_state <- function(locus,source,source_sample,target_row,target_primary,
   do_clip<-cfg$clip_enabled &&
     (cfg$clip_evaluation=='all' || v$status!='VCF_ALT_GT_RESCUE')
   if(do_clip) {
-    competitor_alts<-pm_seq_competitors(target_primary,source,cfg)
+    competitor_primary<-if(is.null(evidence_index)) target_primary else
+      target_primary[evidence_index$primary_competitors[[j]]]
+    competitor_alts<-pm_seq_competitors(competitor_primary,source,cfg)
     # IMPORTANT FIX: the softclip module uses base data.frame column subsetting.
     # pm_slice() returns data.table; passing it through unchanged caused failures
     # for nonempty windows and made technical errors look like biological REVIEW.
     nearby_clips<-if(is.list(clips_target) && !is.data.frame(clips_target))
-      pm_slice(clips_target,source$CHROM,source$POS,cfg$clip_window) else clips_target
+      pm_slice(clips_target,source$CHROM,source$POS,cfg$clip_window,evidence_index$clips,j) else clips_target
     if(!is.null(nearby_clips)) {
       if(!is.data.frame(nearby_clips))
         stop('[POP][SOFTCLIP_INPUT] Unexpected clip-table type for sample=',sid,
@@ -641,10 +745,10 @@ pm_one_state <- function(locus,source,source_sample,target_row,target_primary,
       clip<-list(resolution='NO_CLIP_SUPPORT',reason='EMPTY_TARGET_WINDOW',
         n_good_alt_clips=0L,details=NULL)
     } else {
-      source_tbl<-if(!is.null(source_clip_cache))
+      source_tbl<-if(is.null(source_prepared) && !is.null(source_clip_cache))
         pm_clip_source_slice(source_clip_cache,source$CHROM,source$POS,cfg$clip_window) else NULL
       clip<-e$ra_softclip_evaluate(source,source_clip_path,target_row$softclips[[1L]],
-        source_tbl,nearby_clips,cfg,competitors=competitor_alts)
+        source_tbl,nearby_clips,cfg,competitors=competitor_alts,source_prepared=source_prepared)
     }
   }
   clip_ids<-''
@@ -979,7 +1083,7 @@ pm_audit_selfcheck <- function() {
 # Dynamic chunks balance expensive softclip loci against fast PRIMARY/QC paths.
 # Forks inherit the read-only caches; no cluster export or nested thread pools.
 # Results always retain input order. A failed worker aborts instead of losing loci.
-pm_evidence_parallel <- function(indices,fun,cores=1L,scheduler='dynamic',chunk_loci=4L) {
+pm_evidence_parallel <- function(indices,fun,cores=1L,scheduler='static',chunk_loci=64L) {
   if(!length(indices)) return(list())
   cores<-max(1L,min(as.integer(cores),length(indices)))
   if(.Platform$OS.type!='unix') cores<-1L
@@ -995,8 +1099,18 @@ pm_evidence_parallel <- function(indices,fun,cores=1L,scheduler='dynamic',chunk_
     list(values=lapply(ix,fun),seconds=proc.time()[['elapsed']]-start)
   }
   start<-proc.time()[['elapsed']]
-  parts<-if(cores==1L) lapply(chunks,task) else parallel::mclapply(chunks,task,
-    mc.cores=cores,mc.preschedule=scheduler=='static',mc.set.seed=FALSE)
+  parts<-tryCatch(if(cores==1L) lapply(chunks,task) else parallel::mclapply(chunks,task,
+    mc.cores=cores,mc.preschedule=scheduler=='static',mc.set.seed=FALSE),error=function(err) {
+      # Only process-creation failures are retryable here; scientific/worker
+      # errors remain fatal and never become missing biological evidence.
+      if(cores>1L && grepl('fork',conditionMessage(err),ignore.case=TRUE)) {
+        message('[POP][FORK_RETRY] Reducing workers from ',cores,' to ',max(1L,cores%/%2L))
+        return(structure(list(),retry_cores=max(1L,cores%/%2L)))
+      }
+      stop(err)
+    })
+  if(!is.null(attr(parts,'retry_cores')))
+    return(pm_evidence_parallel(indices,fun,attr(parts,'retry_cores'),scheduler,chunk_loci))
   bad<-vapply(seq_along(parts),function(i) is.null(parts[[i]]) ||
     inherits(parts[[i]],'try-error') || length(parts[[i]]$values)!=length(chunks[[i]]),logical(1))
   if(any(bad)) stop('[POP][WORKER_FAILURE] Evidence worker failed in chunk ',
@@ -1009,6 +1123,122 @@ pm_evidence_parallel <- function(indices,fun,cores=1L,scheduler='dynamic',chunk_
     worker_seconds=sum(seconds),chunk_p50_seconds=unname(quantile(seconds,.5)),
     chunk_max_seconds=max(seconds))
   out
+}
+
+# Durable state lives outside Snakemake's declared outputs. A generation is bound
+# to input identities, scientific parameters, code and package versions.
+pm_atomic_rds <- function(value,path) {
+  dir.create(dirname(path),recursive=TRUE,showWarnings=FALSE)
+  tmp<-tempfile(paste0(basename(path),'.'),tmpdir=dirname(path))
+  on.exit(unlink(tmp),add=TRUE)
+  saveRDS(value,tmp,compress=FALSE,version=2)
+  if(!file.rename(tmp,path)) stop('Cannot publish checkpoint: ',path)
+  invisible(path)
+}
+pm_read_rds <- function(path) {
+  if(!file.exists(path)) return(NULL)
+  tryCatch(readRDS(path),error=function(err) {
+    message('[POP][CHECKPOINT_INVALID] ',path,': ',conditionMessage(err));NULL
+  })
+}
+pm_file_identity <- function(paths) {
+  lapply(as.character(paths),function(path) {
+    if(is.na(path) || !nzchar(path)) return(list(path=path))
+    info<-file.info(path)
+    list(path=normalizePath(path,mustWork=FALSE),size=info$size,mtime=as.numeric(info$mtime))
+  })
+}
+pm_resume_dir <- function(cfg,m) {
+  root<-file.path(cfg$outdir,'resume_PRIVATE','engine')
+  dir.create(root,recursive=TRUE,showWarnings=FALSE)
+  semantic<-cfg
+  semantic[c('manifest','outdir','overwrite','cores','io_cores','clip_cores','memory_mb',
+    'progress_batch_loci','evidence_scheduler','worker_chunk_loci','softclip_config')]<-NULL
+  paths<-unlist(m[,intersect(c('final_rds','quality_regions','vcf_cutesv',
+    'vcf_severus','vcf_sniffles2','softclips'),names(m)),with=FALSE],use.names=FALSE)
+  code<-vapply(c('compare_engine','reference_helpers','sequence_module','sex_module',
+    'softclip_module'),function(k) pm_path(cfg[[k]]),character(1))
+  code<-c(code,file.path(pm_script_dir,'RetroAtlas_population_merge.R'))
+  if(toupper(cfg$reference_build) %in% c('T2T','T2T-CHM13V2.0'))
+    code<-c(code,pm_path(file.path(dirname(pm_path(cfg$compare_engine)),
+      '../../data/reference/T2T.PAR.bed')))
+  packages<-c('data.table','jsonlite','Biostrings','pwalign')
+  versions<-vapply(packages,function(p) if(requireNamespace(p,quietly=TRUE))
+    as.character(utils::packageVersion(p)) else 'absent',character(1))
+  signature<-list(schema=1L,manifest=as.data.frame(m),parameters=semantic,
+    files=pm_file_identity(c(paths,cfg$chromosome_map)),code=tools::md5sum(code),
+    R=R.version.string,packages=versions)
+  tmp<-tempfile(tmpdir=root);on.exit(unlink(tmp),add=TRUE)
+  saveRDS(signature,tmp,compress=FALSE,version=2)
+  key<-unname(tools::md5sum(tmp))
+  dest<-file.path(root,key);dir.create(dest,recursive=TRUE,showWarnings=FALSE)
+  pm_atomic_rds(signature,file.path(dest,'inputs.rds'))
+  dest
+}
+pm_sample_checkpoint <- function(path,sid,locus_ids) {
+  saved<-pm_read_rds(path)
+  if(is.null(saved)) return(NULL)
+  required<-names(pm_empty_state('CHECK','CHECK'))
+  if(!is.list(saved) || !identical(saved$sample_id,sid) ||
+     !is.data.frame(saved$states) || !all(required %in% names(saved$states)) ||
+     !identical(as.character(saved$states$locus_id),as.character(locus_ids)) ||
+     !all(saved$states$sample_id==sid) || anyNA(saved$states$sample_id) ||
+     !is.data.frame(saved$vcf_audit)) {
+    message('[POP][CHECKPOINT_INVALID] Inconsistent sample checkpoint: ',path)
+    return(NULL)
+  }
+  saved
+}
+# Reuse initial loading, strict clustering and the nearby-locus graph as one
+# atomic unit. The parent generation already binds inputs, code and parameters.
+pm_preparation_checkpoint <- function(path,sample_ids) {
+  z<-pm_read_rds(path)
+  if(is.null(z)) return(NULL)
+  tables<-c('all_loci','all_frags','sex_excluded','primary_edges','graph')
+  valid<-is.list(z) && identical(z$schema,1L) &&
+    identical(z$sample_ids,as.character(sample_ids)) &&
+    all(vapply(tables,function(k) is.data.table(z[[k]]),logical(1))) &&
+    is.list(z$clusters) && all(vapply(c('loci','primary','edge_decisions'),
+      function(k) is.data.table(z$clusters[[k]]),logical(1)))
+  if(valid) {
+    loc<-z$clusters$loci;p<-z$clusters$primary
+    valid<-all(c('locus_id','CHROM','POS') %in% names(loc)) &&
+      all(c('uid','locus_id','sample_id') %in% names(p)) &&
+      all(c('locus_a','locus_b') %in% names(z$graph)) &&
+      nrow(loc)>0L && nrow(p)>0L && !anyNA(loc$locus_id) &&
+      !anyDuplicated(loc$locus_id) && !anyNA(p$uid) && !anyDuplicated(p$uid) &&
+      !anyDuplicated(p[,c('locus_id','sample_id'),with=FALSE]) &&
+      all(p$locus_id %in% loc$locus_id) && all(p$sample_id %in% sample_ids) &&
+      all(z$graph$locus_a %in% loc$locus_id) && all(z$graph$locus_b %in% loc$locus_id)
+  }
+  if(!isTRUE(valid)) {
+    message('[POP][CHECKPOINT_INVALID] Inconsistent primary/graph checkpoint: ',path)
+    return(NULL)
+  }
+  z
+}
+
+pm_worker_limit <- function(cfg,n) {
+  requested<-max(1L,min(as.integer(cfg$clip_cores),as.integer(cfg$cores),n))
+  rss<-0;available<-Inf
+  if(file.exists('/proc/self/status')) {
+    z<-grep('^VmRSS:',readLines('/proc/self/status',warn=FALSE),value=TRUE)
+    if(length(z)) rss<-as.numeric(strsplit(trimws(z),'[[:space:]]+')[[1L]][2L])/1024
+  }
+  if(file.exists('/proc/meminfo')) {
+    z<-grep('^MemAvailable:',readLines('/proc/meminfo',warn=FALSE),value=TRUE)
+    if(length(z)) available<-as.numeric(strsplit(trimws(z),'[[:space:]]+')[[1L]][2L])/1024
+  }
+  budget<-if(!is.null(cfg$memory_mb) && cfg$memory_mb>0) cfg$memory_mb else Inf
+  # Conservative headroom estimate, not a promise about arbitrary alignments.
+  reserve<-if(is.finite(budget)) max(1024,0.15*budget) else 1024
+  headroom<-min(budget-rss-reserve,available-reserve)
+  per_worker<-max(2048,0.25*rss)
+  cap<-if(is.finite(headroom)) max(1L,floor(headroom/per_worker)) else requested
+  workers<-as.integer(min(requested,cap))
+  message('[POP][WORKER_BUDGET] requested=',requested,' | workers=',workers,
+    ' | parent_RSS_MB=',round(rss),' | budget_MB=',budget)
+  workers
 }
 
 pm_run <- function(cfg) {
@@ -1040,58 +1270,111 @@ pm_run <- function(cfg) {
   # Only one sample contributes PRIMARY per locus; sex=U excludes X/Y from AF.
   saveRDS(m,file.path(cfg$outdir,'00_manifest_private.rds'))
   pm_checkpoint(cfg$outdir,'MANIFEST',paste0('samples=',nrow(m)),start=started)
-  loaded<-vector('list',nrow(m))
-  for(i in seq_len(nrow(m))) {
-    loaded[[i]]<-pm_load_sample(m[i],e,cfg)
-    message('[POP][LOAD_RDS] ',m$sample_id[[i]],' rows=',nrow(loaded[[i]]$loci))
+  resume_dir<-pm_resume_dir(cfg,m)
+  prepared_path<-file.path(resume_dir,'primary_graph.rds')
+  prepared<-pm_preparation_checkpoint(prepared_path,m$sample_id)
+  if(!is.null(prepared)) {
+    all_loci<-prepared$all_loci;all_frags<-prepared$all_frags
+    sex_excluded<-prepared$sex_excluded;primary_edges<-prepared$primary_edges
+    clusters<-prepared$clusters;graph<-prepared$graph
+    loci<-clusters$loci;p<-clusters$primary
+    pm_checkpoint(cfg$outdir,'PRIMARY_CLUSTER','Validated durable primary/graph checkpoint',
+      status='REUSED',start=started)
+    pm_checkpoint(cfg$outdir,'NEARBY_LOCUS_GRAPH',paste0('candidate_links=',nrow(graph)),
+      status='REUSED',start=started)
+  } else {
+    loaded<-vector('list',nrow(m))
+    for(i in seq_len(nrow(m))) {
+      loaded[[i]]<-pm_load_sample(m[i],e,cfg)
+      message('[POP][LOAD_RDS] ',m$sample_id[[i]],' rows=',nrow(loaded[[i]]$loci))
+    }
+    all_loci<-rbindlist(lapply(loaded,`[[`,'loci'),fill=TRUE)
+    all_frags<-rbindlist(lapply(loaded,`[[`,'fragments'),fill=TRUE)
+    p0<-all_loci[primary_eligible==TRUE]
+    sex_excluded<-all_loci[!pm_detection_eligible(sex_region,m$sex_karyotype[match(sample_id,m$sample_id)],ploidy),
+      .(sample_id,uid,CHROM,POS,SVLEN,sex_region,ploidy,GT)]
+    rm(loaded)
+    message('[POP][PRIMARY] eligible=',nrow(p0),' | excluded sex/unmodeled=',nrow(sex_excluded))
+    if(!nrow(p0)) return(pm_empty_run(m,all_loci,all_frags,sex_excluded,e,cfg,started))
+    primary_edges<-pm_primary_edges(p0,e,cfg)
+    clusters<-pm_cluster(p0,primary_edges,cfg)
+    rm(p0)
+    loci<-clusters$loci;p<-clusters$primary
+    if(anyDuplicated(p$uid) || anyDuplicated(p[,.(locus_id,sample_id)]))
+      stop('PRIMARY identity invariant violated')
+    pm_checkpoint(cfg$outdir,'PRIMARY_CLUSTER',sprintf('%d loci, %d observations, %d accepted edges',
+        nrow(loci),nrow(p),sum(clusters$edge_decisions$accepted)),start=started)
+    graph<-pm_links(loci,p,e,cfg)
+    pm_checkpoint(cfg$outdir,'NEARBY_LOCUS_GRAPH',paste0('candidate_links=',nrow(graph),
+      '; plausible=',sum(graph$plausible)),start=started)
+    pm_atomic_rds(list(schema=1L,sample_ids=as.character(m$sample_id),
+      all_loci=all_loci,all_frags=all_frags,sex_excluded=sex_excluded,
+      primary_edges=primary_edges,clusters=clusters,graph=graph),prepared_path)
   }
-  all_loci<-rbindlist(lapply(loaded,`[[`,'loci'),fill=TRUE)
-  all_frags<-rbindlist(lapply(loaded,`[[`,'fragments'),fill=TRUE)
-  p0<-all_loci[primary_eligible==TRUE]
-  sex_excluded<-all_loci[!pm_detection_eligible(sex_region,m$sex_karyotype[match(sample_id,m$sample_id)],ploidy),
-    .(sample_id,uid,CHROM,POS,SVLEN,sex_region,ploidy,GT)]
-  rm(loaded)
-  message('[POP][PRIMARY] eligible=',nrow(p0),' | excluded sex/unmodeled=',nrow(sex_excluded))
-  if(!nrow(p0)) return(pm_empty_run(m,all_loci,all_frags,sex_excluded,e,cfg,started))
-  primary_edges<-pm_primary_edges(p0,e,cfg)
-  clusters<-pm_cluster(p0,primary_edges,cfg)
-  loci<-clusters$loci;p<-clusters$primary
-  if(anyDuplicated(p$uid) || anyDuplicated(p[,.(locus_id,sample_id)]))
-    stop('PRIMARY identity invariant violated')
-  pm_checkpoint(cfg$outdir,'PRIMARY_CLUSTER',sprintf('%d loci, %d observations, %d accepted edges',
-      nrow(loci),nrow(p),sum(clusters$edge_decisions$accepted)),start=started)
-  graph<-pm_links(loci,p,e,cfg)
-  pm_checkpoint(cfg$outdir,'NEARBY_LOCUS_GRAPH',paste0('candidate_links=',nrow(graph),
-    '; plausible=',sum(graph$plausible)),start=started)
+  rm(prepared)
   # Fast lookup: all primary members per sample, one representative per locus.
   by_sample<-split(p,p$sample_id)
   reps<-p[, .SD[order(-fifelse(is.finite(RQ_SCORE),RQ_SCORE,0),-fifelse(is.finite(alt_support),alt_support,0),abs(POS-median(POS)),uid)][1L],by=locus_id]
-  rep_idx<-setNames(seq_len(nrow(reps)),reps$locus_id)
-  by_locus<-split(p,p$locus_id)
-  # Build a single cache per TSV.gz BEFORE forking any evidence workers.
-  # All samples are included regardless of regional callability because every
-  # sample can contribute source clips for a different target sample.
-  clip_caches<-list()
-  if(cfg$clip_enabled && isTRUE(cfg$source_clip_cache_enabled)) {
+  # All per-locus lookups use this single order, not repeated character scans.
+  reps<-reps[match(loci$locus_id,reps$locus_id)]
+  sources<-lapply(seq_len(nrow(reps)),function(j) as.list(reps[j]))
+  sample_rows<-lapply(seq_len(nrow(m)),function(i) m[i])
+  source_sample_i<-match(reps$sample_id,m$sample_id)
+  sex_regions<-as.character(e$sa_region(loci$CHROM,loci$POS,cfg$reference_build))
+  # Validate durable sample states before preparing any expensive clip evidence.
+  sample_paths<-file.path(resume_dir,sprintf('sample_%03d.rds',seq_len(nrow(m))))
+  restored<-lapply(seq_len(nrow(m)),function(i)
+    pm_sample_checkpoint(sample_paths[[i]],m$sample_id[[i]],loci$locus_id))
+  pending<-which(vapply(restored,is.null,logical(1)))
+  clip_caches<-list();source_features<-list()
+  if(length(pending) && cfg$clip_enabled && isTRUE(cfg$source_clip_cache_enabled)) {
     clip_windows<-pm_clip_cache_windows(reps,cfg)
     message('[POP][CLIP_CACHE_PLAN] samples=',nrow(m),
       ' | representatives=',nrow(reps),' | merged_windows=',nrow(clip_windows),
-      ' | window_bp=',cfg$clip_window,
-      ' | evidence_independent_of_callability=TRUE')
-    cache_dir<-file.path(cfg$outdir,'00_softclip_cache_PRIVATE')
-    if(isTRUE(cfg$source_clip_cache_save_rds))
-      dir.create(cache_dir,recursive=TRUE,showWarnings=FALSE)
+      ' | window_bp=',cfg$clip_window,' | evidence_independent_of_callability=TRUE')
+    cache_dir<-file.path(resume_dir,'softclips')
+    dir.create(cache_dir,recursive=TRUE,showWarnings=FALSE)
     m[,RA_CACHE_INDEX:=seq_len(.N)]
     for(k in seq_len(nrow(m))) {
-      cache<-pm_clip_cache_prepare(m[k],clip_windows,e,cfg,cache_dir)
-      clip_caches[[m$sample_id[[k]]]]<-cache
+      sid<-m$sample_id[[k]]
+      feature_path<-file.path(resume_dir,sprintf('source_features_%03d.rds',k))
+      features<-pm_read_rds(feature_path)
+      cache_file<-file.path(cache_dir,sprintf('softclip_cache_%03d.rds',k))
+      # Load at most one sample's raw sequences; workers inherit only compact
+      # source summaries and the current target sample's indexed clips.
+      cache<-NULL
+      # Existing source summaries need no raw table here. Pending targets
+      # validate/load their own disk cache once, when evidence actually starts.
+      if(is.null(features) || !cfg$source_clip_cache_save_rds || !file.exists(cache_file))
+        cache<-pm_clip_cache_prepare(m[k],clip_windows,e,cfg,cache_dir)
+      if(is.null(features)) {
+        features<-list()
+        source_ids<-which(reps$sample_id==sid)
+        if(!is.null(cache)) {
+          source_windows<-pm_window_index(cache$source,reps$CHROM[source_ids],
+            reps$POS[source_ids],cfg$clip_window)
+          for(ii in seq_along(source_ids)) {
+            src<-sources[[source_ids[[ii]]]]
+            if(!isTRUE(src$seq_valid)) next
+            tbl<-pm_clip_source_slice(cache$source,src$CHROM,src$POS,cfg$clip_window,
+              source_windows,ii)
+            features[[src$locus_id]]<-e$ra_softclip_source_prepare(src,tbl,cfg)
+          }
+        }
+        pm_atomic_rds(features,feature_path)
+      }
+      message('[POP][SOURCE_FEATURES_READY] sample=',sid,' | loci=',length(features))
+      source_features<-c(source_features,features)
+      if(cfg$source_clip_cache_save_rds && file.exists(cache_file))
+        clip_caches[[sid]]<-cache_file else if(!is.null(cache)) clip_caches[[sid]]<-cache
+      rm(cache,features);gc(verbose=FALSE)
     }
     m[,RA_CACHE_INDEX:=NULL]
-    message('[POP][CLIP_CACHE_GLOBAL_READY] samples=',length(clip_caches),
-      ' | no_repeated_source_gzip_scans=TRUE')
+    message('[POP][CLIP_CACHE_GLOBAL_READY] sources=',length(source_features),
+      ' | target_loading=one_sample_at_a_time | source_alignments=reused')
   }
-  graph_by_locus<-lapply(loci$locus_id,function(lid) pm_neighbors(lid,graph))
-  names(graph_by_locus)<-loci$locus_id
+  graph_by_locus<-pm_neighbor_index(loci$locus_id,graph)
+  source_features<-unname(source_features[match(loci$locus_id,names(source_features))])
   fragments_by_sample<-if(nrow(all_frags)) split(all_frags,all_frags$sample_id) else list()
   fragments_by_sample<-lapply(fragments_by_sample,function(x) {
     setorder(x,CHROM,POS);split(x,x$CHROM)
@@ -1100,10 +1383,17 @@ pm_run <- function(cfg) {
   rows<-vector('list',nrow(m));vcf_audits<-vector('list',nrow(m))
   for(t in seq_len(nrow(m))) {
     target<-m[t];sid<-target$sample_id[[1L]]
+    if(!is.null(restored[[t]])) {
+      rows[[t]]<-restored[[t]]$states;vcf_audits[[t]]<-restored[[t]]$vcf_audit
+      restored[t]<-list(NULL)
+      pm_checkpoint(cfg$outdir,paste0('EVIDENCE_',sid),'Validated durable checkpoint',status='REUSED',start=started)
+      next
+    }
     started_sample<-Sys.time()
     prim<-by_sample[[sid]]
     if(is.null(prim)) prim<-p[0L]
-    prim_i<-setNames(seq_len(nrow(prim)),prim$locus_id)
+    prim_i<-match(loci$locus_id,prim$locus_id)
+    ploidies<-as.integer(e$sa_ploidy(sex_regions,target$sex_karyotype[[1L]]))
     v<-pm_read_sample_vcf(target,e,cfg)
     vcf_audits[[t]]<-v$audit
     missing_vcf<-any(!v$audit$status %in% c('OK','EMPTY'))
@@ -1113,7 +1403,7 @@ pm_run <- function(cfg) {
     q<-e$ra_quality(target$quality_regions[[1L]],cfg$chromosome_map,
       loci[,.(uid=locus_id,CHROM,POS)],cfg,target$sex[[1L]])
     q[,frac_ge20:=NA_real_]  # Regional mean depth; no artificial >=20x fraction.
-    q_i<-setNames(seq_len(nrow(q)),q$uid)
+    q_i<-match(loci$locus_id,q$uid)
     # Quality is computed once from matched BED intervals and reused by all
     # batches. PRIMARY observations remain governed by the original D1 RDS QC;
     # log BED disagreement without silently redefining PRIMARY membership.
@@ -1135,7 +1425,15 @@ pm_run <- function(cfg) {
     clips<-NULL
     if(cfg$clip_enabled && isTRUE(cfg$source_clip_cache_enabled) &&
        !is.null(clip_caches[[sid]])) {
-      clips<-clip_caches[[sid]]$target
+      entry<-clip_caches[[sid]]
+      if(is.character(entry)) {
+        cache_row<-copy(target);cache_row[,RA_CACHE_INDEX:=t]
+        current_cache<-pm_clip_cache_prepare(cache_row,clip_windows,e,cfg,cache_dir)
+        rm(cache_row)
+      } else current_cache<-entry
+      if(is.null(current_cache)) stop('Target clip cache unavailable: ',sid)
+      clips<-current_cache$target
+      rm(current_cache,entry)
       message('[POP][CLIP_CACHE_REUSE] target=',sid,
         ' | source_and_target=shared | no_second_gzip_scan=TRUE')
     } else if(cfg$clip_enabled && cfg$clip_input_mode=='preload') {
@@ -1150,7 +1448,15 @@ pm_run <- function(cfg) {
         rm(tab)
       }
     }
-    workers<-min(as.integer(cfg$clip_cores),as.integer(cfg$cores),nrow(loci))
+    evidence_index<-list(
+      vcf=pm_window_index(vcf_split,reps$CHROM,reps$POS,cfg$vcf_window),
+      fragments=pm_window_index(frags,reps$CHROM,reps$POS,cfg$fragment_window),
+      clips=if(is.list(clips) && !is.data.frame(clips))
+        pm_window_index(clips,reps$CHROM,reps$POS,cfg$clip_window) else NULL,
+      primary_nearby=pm_primary_rows(prim,loci$CHROM,loci$POS,cfg$reconcile_window),
+      primary_competitors=pm_primary_rows(prim,reps$CHROM,reps$POS,cfg$rescue_window))
+    gc(verbose=FALSE)
+    workers<-pm_worker_limit(cfg,nrow(loci))
     n_clips_preloaded<-if(!is.null(clips) && is.list(clips))
       sum(vapply(clips,nrow,integer(1))) else NA_integer_
     message('[POP][EVIDENCE_BEGIN] sample=',sid,' | loci=',nrow(loci),
@@ -1160,13 +1466,11 @@ pm_run <- function(cfg) {
       ' | progress_batch_loci=',cfg$progress_batch_loci,
       ' | scheduler=',cfg$evidence_scheduler,' | worker_chunk_loci=',cfg$worker_chunk_loci)
     work_one <- function(j) {
-      if(workers>1L) data.table::setDTthreads(1L)
       loc<-loci[j];lid<-loc$locus_id[[1L]]
-      reg<-as.character(e$sa_region(loc$CHROM[[1L]],loc$POS[[1L]],cfg$reference_build))
-      pl<-as.integer(e$sa_ploidy(reg,target$sex_karyotype[[1L]]))
-      if(!cfg$include_sex_chromosomes && reg!='AUTOSOME') pl<-NA_integer_
-      if(lid %in% names(prim_i)) {
-        src<-prim[prim_i[[lid]]]
+      reg<-sex_regions[[j]];pl<-ploidies[[j]]
+      if(!is.na(prim_i[[j]])) {
+        if(!cfg$include_sex_chromosomes && reg!='AUTOSOME') pl<-NA_integer_
+        src<-prim[prim_i[[j]]]
         gt<-e$ra_gt_info(src$GT[[1L]],pl)
         dose<-gt$dosage
         if(is.finite(dose) && dose==0L) {
@@ -1181,18 +1485,17 @@ pm_run <- function(cfg) {
           evidence_level='PRIMARY')]
         return(x)
       } else {
-        k<-q_i[[lid]]
+        k<-q_i[[j]]
         qr<-if(length(k) && is.finite(k)) q[k] else
           data.table(callable=FALSE,quality_status='QUALITY_LOOKUP_MISSING',
             frac_ge20=NA_real_,mean_depth=NA_real_)
-        source<-as.list(reps[rep_idx[[lid]]])
-        source_row<-m[sample_id==source$sample_id]
+        source<-sources[[j]]
+        source_row<-sample_rows[[source_sample_i[[j]]]]
         return(pm_one_state(loc,source,source_row,target,prim,
-          graph_by_locus[[lid]],qr,vcf_split,frags,clips,
+          graph_by_locus[[j]],qr,vcf_split,frags,clips,
           source_row$softclips[[1L]],e,cfg,missing_vcf,
-          source_clip_cache=if(cfg$source_clip_cache_enabled &&
-            !is.null(clip_caches[[source$sample_id]]))
-              clip_caches[[source$sample_id]]$source else NULL))
+          source_prepared=source_features[[j]],sex_region=reg,ploidy=pl,
+          evidence_index=evidence_index,j=j))
       }
     }
     # Parallel batches give the parent a genuine progress heartbeat (workers are
@@ -1209,7 +1512,9 @@ pm_run <- function(cfg) {
       batch_start<-Sys.time()
       result<-pm_evidence_parallel(indices,work_one,cores=workers,
         scheduler=cfg$evidence_scheduler,chunk_loci=cfg$worker_chunk_loci)
-      perf<-attr(result,'performance');perf[,`:=`(sample_id=sid,batch=batch_i)]
+      perf<-attr(result,'performance')
+      workers<-min(workers,perf$workers[[1L]])
+      perf[,`:=`(sample_id=sid,batch=batch_i)]
       setcolorder(perf,c('sample_id','batch',setdiff(names(perf),c('sample_id','batch'))))
       fwrite(perf,performance_path,sep='\t',append=TRUE)
       one[indices]<-result
@@ -1258,6 +1563,7 @@ pm_run <- function(cfg) {
        any(rows[[t]]$state %in% c('RESCUE_GT','RESCUE_ASSUMED') &
          !(rows[[t]]$callable %in% TRUE)))
       stop('[POP][REGIONAL_QC_GATE_INVARIANT] Rescue bypassed regional quality gate: ',sid)
+    pm_atomic_rds(list(sample_id=sid,states=rows[[t]],vcf_audit=vcf_audits[[t]]),sample_paths[[t]])
     rm(v,vcf_split,clips,one,q)
     gc(verbose=FALSE)
     pm_checkpoint(cfg$outdir,paste0('EVIDENCE_',sid),sprintf('loci=%d | seconds=%.1f | clip_errors=%d',
